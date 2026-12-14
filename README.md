@@ -10,15 +10,17 @@
 ```text
 .
 ├── frontend/                 React + Vite + TypeScript 前端
-│   ├── src/views/WorkbenchView.vue|tsx  全部模块共享工作台
-│   ├── src/data/modules.ts              18个业务模块配置
+│   ├── src/views/WorkbenchView.tsx     全部模块共享工作台
+│   ├── src/composables/                列表加载与详情展开逻辑
+│   ├── src/data/modules.ts             20 个业务模块配置
 │   ├── src/api/              统一请求封装
 │   └── vite.config.ts        dev server 配置（open: false）
 ├── backend/                  FastAPI（Python） 后端
-│   ├── app/routers/resource.py  通用查询/导出/登记/动作接口
+│   ├── app/routers/resource.py  通用查询/导出/登记/动作/关联/回执接口
 │   ├── app/services/<key>.py    每个模块独立领域逻辑
-│   ├── app/services/base.py     共享服务骨架
-│   └── app/store.py          内存数据仓库与示例数据
+│   ├── app/services/base.py     共享服务骨架与存放位置占用
+│   ├── app/store.py          跨模块写事务、回执去重与冲突回滚
+│   └── app/seed.py           互相引用的示例单据
 ├── .gitignore
 └── docker-compose.yml
 ```
@@ -71,9 +73,24 @@ npm run dev
 | 存放位置 | `slot` | 存放位 | 位置编号、存放区、层架号 |
 | 发放交接 | `handover` | 发放交接单 | 交接单号、发放单号、交出方 |
 
+## 业务链路
+
+一条器械包会依次经过这些单据，任何一张不满足条件都会在服务端被拒绝并整体回滚：
+
+1. 器械包登记清洗会生成清洗记录；清洗完成并达到该方式的最低时长后，器械包标记清洗已完成。
+2. 灭菌批次开始灭菌要看设备是否运行中、校验有效期是否过期、灭菌温度是否在该方式区间内；
+   完成灭菌会自动开出一张待监测记录。
+3. 灭菌监测登记合格后，器械包才能完成灭菌并放行，同时生成追溯记录与效期提醒。
+4. 申领单审核通过会生成发放单；器械包出库要占用存放位置，发放单确认发放后生成发放交接单，
+   接收方本人签收后发放单才能登记签收。
+5. 临床使用登记要凭已签收的发放单和生效的追溯记录，回收后器械包回到待清洗并释放存放位置。
+6. 召回单发起后会冻结该批次的追溯记录并给器械包打上召回标记，结案前不能重新发放。
+
 ## 约定
 
-- 全部模块共享`frontend/src/views/WorkbenchView.vue|tsx`和一套资源路由。
-- 各模块的校验和状态流转位于对应的服务文件中。
-- 列表接口统一返回 `{ items, total, page, size }`，动作接口统一返回 `{ ok, message }`。
-- 状态流转只允许在 `app/services` 里改，路由层不做业务判断。
+- 全部模块共享 `frontend/src/views/WorkbenchView.tsx` 和一套资源路由。
+- 各模块的校验和状态流转位于对应的服务文件中，路由层不做业务判断。
+- 列表接口统一返回 `{ items, total, page, size }`，动作接口统一返回 `{ ok, message, entry, version }`。
+- 动作请求带 `request_key` 时按请求号去重，重复送达只会生效一次；
+  带 `expected_version` 时若单据已被他人更新会直接拒绝。
+- 任何一条前置条件不满足都会抛 `ConflictError`，写事务整体回滚，不会留下改了一半的单据。

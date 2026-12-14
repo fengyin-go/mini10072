@@ -1,63 +1,66 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 
 import {
   createEntry,
   downloadEntries,
-  listEntries,
   moduleMeta,
+  newRequestKey,
   runAction as applyAction,
 } from '@/api/backend-service'
+import { useWorkbenchDetail, useWorkbenchList } from '@/composables/workbench-loaders'
 import type { EntryRow } from '@/data/types'
+
+type PendingAction = {
+  row: EntryRow
+  action: string
+  requestKey: string
+}
 
 export default function WorkbenchView({ moduleKey }: { moduleKey: string }) {
   const meta = moduleMeta(moduleKey)
-  const [rows, setRows] = useState<EntryRow[]>([])
-  const [total, setTotal] = useState(0)
-  const [errorMessage, setErrorMessage] = useState('')
   const [filters, setFilters] = useState<Record<string, string>>({})
+  const { rows, total, errorMessage, reload, setErrorMessage } = useWorkbenchList(meta, filters)
+  const { related, receipts, detailError, expandedId, toggleDetail } = useWorkbenchDetail(meta)
   const [showCreate, setShowCreate] = useState(false)
   const [creating, setCreating] = useState(false)
   const [createValues, setCreateValues] = useState<Record<string, string>>({})
+  const [pendingAction, setPendingAction] = useState<PendingAction | null>(null)
+  const [actionValues, setActionValues] = useState<Record<string, string>>({})
+  const [operator, setOperator] = useState('')
+  const [submitting, setSubmitting] = useState(false)
+
   const filterFields = useMemo(() => meta.fields.slice(0, 3), [meta])
   const stats = useMemo(() => [
     { label: meta.metrics[0], value: total },
     { label: meta.metrics[1], value: rows.filter((row) => row.status === meta.statuses[1]).length },
     {
       label: meta.metrics[2],
-      value: rows.filter((row) => row.status === (meta.statuses.includes('已确认') ? '已确认' : meta.statuses[meta.statuses.length - 1])).length,
+      value: rows.filter((row) => row.status === meta.statuses[meta.statuses.length - 1]).length,
     },
   ], [meta, rows, total])
-
-  const requestNumber = useRef(0)
-  const reload = useCallback(async () => {
-    const current = ++requestNumber.current
-    setErrorMessage('')
-    try {
-      const payload = await listEntries(meta.key, filters)
-      if (current !== requestNumber.current) return
-      setRows(payload.items)
-      setTotal(payload.total)
-    } catch (error) {
-      if (current === requestNumber.current) setErrorMessage(error instanceof Error ? error.message : '业务列表读取失败')
-    }
-  }, [filters, meta.key])
 
   useEffect(() => {
     void reload()
   }, [reload])
 
-  function openCreate() {
+  const openCreate = useCallback(() => {
     setCreateValues(Object.fromEntries(meta.fields.map((field) => [field, ''])))
     setErrorMessage('')
     setShowCreate(true)
-  }
+  }, [meta.fields, setErrorMessage])
+
+  const openAction = useCallback((action: string, row: EntryRow) => {
+    setPendingAction({ row, action, requestKey: newRequestKey(`${row.id}-${action}`) })
+    setActionValues({})
+    setErrorMessage('')
+  }, [setErrorMessage])
 
   async function submitCreate(event: React.FormEvent) {
     event.preventDefault()
     setCreating(true)
     setErrorMessage('')
     try {
-      const result = await createEntry(meta.key, createValues)
+      const result = await createEntry(meta.key, createValues, operator, newRequestKey('new'))
       if (!result.ok) throw new Error(result.message)
       setShowCreate(false)
       await reload()
@@ -68,14 +71,26 @@ export default function WorkbenchView({ moduleKey }: { moduleKey: string }) {
     }
   }
 
-  async function runAction(action: string, row: EntryRow) {
+  async function submitAction(event: React.FormEvent) {
+    event.preventDefault()
+    if (!pendingAction) return
+    setSubmitting(true)
     setErrorMessage('')
     try {
-      const result = await applyAction(meta.key, Number(row.id), action)
+      const result = await applyAction(meta.key, Number(pendingAction.row.id), pendingAction.action, {
+        operator,
+        expectedVersion: Number(pendingAction.row.version ?? 1),
+        requestKey: pendingAction.requestKey,
+        values: actionValues,
+      })
       if (!result.ok) throw new Error(result.message)
+      setPendingAction(null)
+      setActionValues({})
       await reload()
     } catch (error) {
       setErrorMessage(error instanceof Error ? error.message : '操作失败')
+    } finally {
+      setSubmitting(false)
     }
   }
 
@@ -95,6 +110,15 @@ export default function WorkbenchView({ moduleKey }: { moduleKey: string }) {
           <p className="page-desc">{meta.desc}</p>
         </div>
         <div className="page-actions">
+          <label className="operator-field">
+            <span>操作人</span>
+            <input
+              data-testid="operator"
+              value={operator}
+              placeholder="本次操作人"
+              onChange={(event) => setOperator(event.target.value)}
+            />
+          </label>
           <button className="btn primary" data-testid="open-create" type="button" onClick={openCreate}>
             登记{meta.entity}
           </button>
@@ -126,12 +150,7 @@ export default function WorkbenchView({ moduleKey }: { moduleKey: string }) {
           </label>
         ))}
         <button className="btn" data-testid="query" type="submit">查询</button>
-        <button
-          className="btn ghost"
-          data-testid="reset"
-          type="button"
-          onClick={() => setFilters({})}
-        >
+        <button className="btn ghost" data-testid="reset" type="button" onClick={() => setFilters({})}>
           重置条件
         </button>
       </form>
@@ -147,16 +166,19 @@ export default function WorkbenchView({ moduleKey }: { moduleKey: string }) {
         <tbody>
           {rows.map((row) => (
             <tr key={String(row.id)} data-testid={`row-${row.id}`} data-status={String(row.status)}>
-              {meta.fields.map((column) => <td key={column}>{row[column] ?? '—'}</td>)}
+              {meta.fields.map((column) => <td key={column}>{String(row[column] ?? '—')}</td>)}
               <td>{row.status}</td>
               <td className="row-actions">
+                <button className="link" type="button" data-testid={`detail-${row.id}`} onClick={() => void toggleDetail(row)}>
+                  {expandedId === Number(row.id) ? '收起' : '详情'}
+                </button>
                 {meta.actions.map((action) => (
                   <button
                     key={action}
                     className="link"
                     type="button"
                     data-testid={`action-${row.id}-${action}`}
-                    onClick={() => void runAction(action, row)}
+                    onClick={() => openAction(action, row)}
                   >
                     {action}
                   </button>
@@ -173,6 +195,39 @@ export default function WorkbenchView({ moduleKey }: { moduleKey: string }) {
           )}
         </tbody>
       </table></div>
+
+      {expandedId !== null && (
+        <section className="detail-panel" data-testid="detail-panel">
+          <h3>{meta.entity}详情</h3>
+          <ul className="detail-fields">
+            {meta.detailFields.map((field) => (
+              <li key={field}>
+                <span>{field}</span>
+                <strong>{String(rows.find((row) => Number(row.id) === expandedId)?.[field] ?? '—')}</strong>
+              </li>
+            ))}
+          </ul>
+          <h4>关联单据</h4>
+          <ul className="related-list">
+            {related.map((item) => (
+              <li key={`${item.module}-${item.id}`}>
+                {item.label}｜{item.status}｜{item.summary}
+              </li>
+            ))}
+            {!related.length && <li>暂无关联单据</li>}
+          </ul>
+          <h4>操作回执</h4>
+          <ul className="receipt-list">
+            {receipts.map((item) => (
+              <li key={item.key}>
+                {item.action}｜{item.operator || '未留操作人'}｜{item.created_at}
+              </li>
+            ))}
+            {!receipts.length && <li>暂无操作回执</li>}
+          </ul>
+          {detailError && <p className="error-text">{detailError}</p>}
+        </section>
+      )}
 
       {showCreate && (
         <div className="modal-backdrop" data-testid="create-modal">
@@ -193,6 +248,39 @@ export default function WorkbenchView({ moduleKey }: { moduleKey: string }) {
               <button className="btn" type="button" onClick={() => setShowCreate(false)}>取消</button>
               <button className="btn primary" data-testid="submit-create" type="submit" disabled={creating}>
                 {creating ? '提交中…' : '确认登记'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {pendingAction && (
+        <div className="modal-backdrop" data-testid="action-modal">
+          <form className="modal" onSubmit={(event) => void submitAction(event)}>
+            <h3>{pendingAction.action}</h3>
+            <p className="modal-desc">
+              {meta.entity} {String(pendingAction.row.id)}，当前状态「{pendingAction.row.status}」
+            </p>
+            <label className="create-field">
+              <span>备注或原因</span>
+              <input
+                data-testid="action-remark"
+                value={actionValues['备注'] ?? ''}
+                onChange={(event) => setActionValues({ ...actionValues, 备注: event.target.value })}
+              />
+            </label>
+            <label className="create-field">
+              <span>补充字段</span>
+              <input
+                data-testid="action-extra"
+                value={actionValues['补充'] ?? ''}
+                onChange={(event) => setActionValues({ ...actionValues, 补充: event.target.value })}
+              />
+            </label>
+            <div className="page-actions">
+              <button className="btn" type="button" onClick={() => setPendingAction(null)}>取消</button>
+              <button className="btn primary" data-testid="submit-action" type="submit" disabled={submitting}>
+                {submitting ? '提交中…' : '确认提交'}
               </button>
             </div>
           </form>
